@@ -28,7 +28,8 @@ def reference_pack(values):
     return packed, scale
 
 
-def test_gbsa_mode8_matches_same_quantization_math():
+@pytest.mark.parametrize("fp8_fallback", [False, True])
+def test_gbsa_decode_matches_selected_cache_format(fp8_fallback):
     from importlib import import_module
 
     bridge = import_module(
@@ -46,9 +47,9 @@ def test_gbsa_mode8_matches_same_quantization_math():
     views = a8c4_cache_views(pages)
     query = (torch.randn((8, 16, 128), generator=generator) * 0.2).to(torch.float8_e4m3fn)
     output = torch.empty((8, 16, 128), dtype=torch.bfloat16, device="npu")
-    minimax_m3_sparse_attn_decode(
+    args = (
         query.npu(),
-        (views[0][1], views[1][1]),
+        (views[0][0], views[1][0]) if fp8_fallback else (views[0][1], views[1][1]),
         torch.zeros((1, 8, 1), dtype=torch.int32, device="npu"),
         torch.zeros((1, 1), dtype=torch.int32, device="npu"),
         torch.tensor([128], dtype=torch.int32, device="npu"),
@@ -56,10 +57,23 @@ def test_gbsa_mode8_matches_same_quantization_math():
         128**-0.5,
         output,
         8,
-        select_num_idx=torch.ones((1, 8), dtype=torch.int32, device="npu"),
-        dequant_scale=(views[0][2], views[1][2]),
-        indices_are_sorted=True,
     )
+    kwargs = {
+        "select_num_idx": torch.ones((1, 8), dtype=torch.int32, device="npu"),
+        "dequant_scale": None if fp8_fallback else (views[0][2], views[1][2]),
+        "indices_are_sorted": True,
+    }
+    minimax_m3_sparse_attn_decode(*args, **kwargs)
+    if fp8_fallback:
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph):
+            minimax_m3_sparse_attn_decode(*args, **kwargs)
+        graph.replay()
+        reference = torch.empty_like(output)
+        native_cache = tuple(tensor.reshape(1, 128, 1, 128).to(torch.float8_e4m3fn).npu() for tensor in (key, value))
+        minimax_m3_sparse_attn_decode(args[0].bfloat16(), native_cache, *args[2:7], reference, args[8], **kwargs)
+        torch.testing.assert_close(output.cpu().float(), reference.cpu().float(), rtol=0, atol=0)
+        return
 
     def restore(values):
         packed, scales = reference_pack(values)

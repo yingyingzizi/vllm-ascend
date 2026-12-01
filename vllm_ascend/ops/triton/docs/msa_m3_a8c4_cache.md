@@ -9,6 +9,23 @@ The typed additional configuration defaults to `false`: ordinary FP8 and BF16
 cache behavior is preserved. An FP8 dtype alone cannot select a different page
 layout, so this experimental layout needs a separate explicit opt-in.
 
+To decode selected target-model layers from FP8 instead of FP4, set zero-based
+global layer IDs (also when using pipeline parallelism):
+
+```bash
+--kv-cache-dtype fp8 \
+--additional-config '{"sparse_attention_quant_config":{"enable_a8c4":true,"fp8_decode_layer_ids":[0,1,58,59]}}'
+```
+
+An empty list keeps all sparse layers on A8C4. IDs must be unique integers in
+`[0, num_hidden_layers)`, and a nonempty list requires `enable_a8c4=true`.
+Restart the service after changing the list. The setting only selects the
+decode read format: prefill, dual-format allocation and both cache writes stay
+unchanged. It does not save cache memory or change weight quantization, the
+indexer or the DSpark draft's cache. FP4 and FP8 decode use separate persistent
+GBSA schedules even when their layer geometry matches. PD peers still exchange
+the same complete dual-format pages; the decode side selects which region to read.
+
 `a8c4_cache_views` aliases matching FP8 K/V planes of shape
 `[blocks, 128, kv_heads, 256]`. Logical head size remains 128. Each plane stores
 an FP8 region, packed FP4 E2M1 region and BF16 per-token/group-16 scales, followed

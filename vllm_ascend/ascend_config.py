@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from statistics import NormalDist
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
 from pydantic_core import ArgsKwargs
@@ -524,6 +524,11 @@ class SparseAttentionQuantConfig:
     """Opt-in sparse-attention quantization; native cache behavior is the default."""
 
     enable_a8c4: bool = False
+    # Zero-based target-model layers that read the FP8 region during decode.
+    fp8_decode_layer_ids: tuple[Annotated[int, Field(ge=0, strict=True)], ...] = ()
+
+    def use_a8c4_for_decode(self, layer_index: int) -> bool:
+        return self.enable_a8c4 and layer_index not in self.fp8_decode_layer_ids
 
     @classmethod
     def from_vllm_config(cls, vllm_config: VllmConfig) -> SparseAttentionQuantConfig:
@@ -534,8 +539,16 @@ class SparseAttentionQuantConfig:
 
     def validate(self, vllm_config: VllmConfig) -> None:
         if not self.enable_a8c4:
+            if self.fp8_decode_layer_ids:
+                raise ValueError("fp8_decode_layer_ids requires enable_a8c4")
             return
         model = vllm_config.model_config
+        if self.fp8_decode_layer_ids:
+            num_layers = model.hf_text_config.num_hidden_layers
+            if len(set(self.fp8_decode_layer_ids)) != len(self.fp8_decode_layer_ids):
+                raise ValueError("fp8_decode_layer_ids must be unique")
+            if any(layer >= num_layers for layer in self.fp8_decode_layer_ids):
+                raise ValueError(f"fp8_decode_layer_ids must be in [0, {num_layers})")
         architectures = model.hf_config.architectures or []
         if not is_950() or not any(name.startswith("MiniMaxM3") for name in architectures):
             raise ValueError("A8C4 currently requires MiniMax-M3/M3.1 on Ascend 950")

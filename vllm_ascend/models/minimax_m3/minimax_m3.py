@@ -330,7 +330,9 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             prefix,
             vllm_config.model_config,
         )
-        self.use_a8c4 = SparseAttentionQuantConfig.from_vllm_config(vllm_config).enable_a8c4
+        sparse_quant_config = SparseAttentionQuantConfig.from_vllm_config(vllm_config)
+        self.use_a8c4 = sparse_quant_config.enable_a8c4
+        self.use_a8c4_decode = self.use_a8c4 and sparse_quant_config.use_a8c4_for_decode(extract_layer_index(prefix))
         if self.use_a8c4:
             if (
                 self.head_dim != 128
@@ -356,6 +358,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             topk_blocks=sparse_cfg["sparse_topk_blocks"],
             sparse_block_size=sparse_cfg["sparse_block_size"],
             use_a8c4=self.use_a8c4,
+            use_a8c4_decode=self.use_a8c4_decode,
         )
         self.topk_blocks = sparse_cfg["sparse_topk_blocks"]
         self.sparse_block_size = sparse_cfg["sparse_block_size"]

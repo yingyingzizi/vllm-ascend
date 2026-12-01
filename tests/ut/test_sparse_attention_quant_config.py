@@ -10,7 +10,10 @@ from vllm_ascend.ascend_config import AscendConfig, SparseAttentionQuantConfig, 
 
 def make_config():
     return SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"])),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["MiniMaxM3SparseForCausalLM"]),
+            hf_text_config=SimpleNamespace(num_hidden_layers=60),
+        ),
         parallel_config=SimpleNamespace(
             pipeline_parallel_size=1, prefill_context_parallel_size=1, decode_context_parallel_size=1, nnodes=1
         ),
@@ -27,15 +30,22 @@ def test_default_preserves_native_behavior():
 
 def test_draft_does_not_inherit_target_a8c4():
     config = make_config()
-    config.additional_config = {"sparse_attention_quant_config": {"enable_a8c4": True}}
+    config.additional_config = {
+        "sparse_attention_quant_config": {"enable_a8c4": True, "fp8_decode_layer_ids": [0, 1, 58, 59]}
+    }
     with draft_config_context():
-        assert not SparseAttentionQuantConfig.from_vllm_config(config).enable_a8c4
-    assert SparseAttentionQuantConfig.from_vllm_config(config).enable_a8c4
+        draft = SparseAttentionQuantConfig.from_vllm_config(config)
+        assert not draft.enable_a8c4 and not draft.fp8_decode_layer_ids
+    target = SparseAttentionQuantConfig.from_vllm_config(config)
+    assert target.enable_a8c4 and target.fp8_decode_layer_ids == (0, 1, 58, 59)
     assert config.additional_config["sparse_attention_quant_config"]["enable_a8c4"]
 
 
 def test_typed_draft_config_masks_a8c4_before_validation():
-    config = AscendConfig(sparse_kv_offload_config={}, sparse_attention_quant_config={"enable_a8c4": True})
+    config = AscendConfig(
+        sparse_kv_offload_config={},
+        sparse_attention_quant_config={"enable_a8c4": True, "fp8_decode_layer_ids": [0, 59]},
+    )
 
     # Stop at the next validator after observing the effective sparse config,
     # so this regression does not depend on unrelated full VllmConfig fields.
@@ -44,6 +54,7 @@ def test_typed_draft_config_masks_a8c4_before_validation():
 
     def observe(sparse_config, vllm_config):
         assert not sparse_config.enable_a8c4
+        assert not sparse_config.fp8_decode_layer_ids
         raise ValidationReached
 
     with (
@@ -73,6 +84,34 @@ def test_typed_config_rejects_invalid_boolean():
 def test_supported_single_node_config():
     with patch("vllm_ascend.ascend_config.is_950", return_value=True):
         SparseAttentionQuantConfig(enable_a8c4=True).validate(make_config())
+
+
+@pytest.mark.parametrize("layers", [[], [0, 1, 58, 59], list(range(60))])
+def test_fp8_decode_layer_selection(layers):
+    config = TypeAdapter(SparseAttentionQuantConfig).validate_python(
+        {"enable_a8c4": True, "fp8_decode_layer_ids": layers}
+    )
+    with patch("vllm_ascend.ascend_config.is_950", return_value=True):
+        config.validate(make_config())
+    assert config.fp8_decode_layer_ids == tuple(layers)
+    assert [layer for layer in range(60) if not config.use_a8c4_for_decode(layer)] == layers
+
+
+@pytest.mark.parametrize("layers", [[-1], [1.5], [True], ["1"]])
+def test_fp8_decode_layer_ids_require_nonnegative_integers(layers):
+    with pytest.raises(ValidationError):
+        SparseAttentionQuantConfig(enable_a8c4=True, fp8_decode_layer_ids=layers)
+
+
+@pytest.mark.parametrize("layers,message", [([0, 0], "unique"), ([60], r"\[0, 60\)")])
+def test_fp8_decode_layer_ids_reject_duplicates_and_out_of_range(layers, message):
+    with pytest.raises(ValueError, match=message):
+        SparseAttentionQuantConfig(enable_a8c4=True, fp8_decode_layer_ids=layers).validate(make_config())
+
+
+def test_fp8_decode_layer_ids_require_a8c4():
+    with pytest.raises(ValueError, match="requires enable_a8c4"):
+        SparseAttentionQuantConfig(fp8_decode_layer_ids=(0,)).validate(make_config())
 
 
 @pytest.mark.parametrize("pp_size,nnodes", [(2, 1), (4, 1), (2, 2), (1, 2)])
