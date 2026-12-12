@@ -12,7 +12,7 @@
   layout. K and V each have their own plane.
 - **Algorithm flow**: Reserve D80 only for quantized layers; expose data and scale
   regions within each page; quantize using the existing group-16 FP4 writer;
-  stream selected FP4 pages into BF16 tiles for prefill, and use GBSA mode 8
+  unpack FP4 pages for prefill and use GBSA mode 8
   for decode. Native FP8 fallback layers
   reserve D128 and use the existing writes and FP8 attention paths.
 - **Selection**: The model automatically selects compact pages for the supported
@@ -40,13 +40,14 @@
   Block strides may exceed the payload when K/V planes are interleaved.
 - The input and cache devices must agree. There is no FP8 shadow cache or
   persistent dequantized workspace. The scatter path accepts zero active tokens.
-- Quantized-layer prefill uses FP4 history and FP8 Q, converted to BF16 inside
-  the existing paged GQA Triton kernel. Each program streams one selected
-  128-token page in 32-token tiles through its online softmax. Its temporary tile size
-  does not grow with the history length; no full dense history is materialized.
-  CANN mode 8 rejects prefill query lengths greater than 16 and is retained only
-  for decode. This changes
-  prefill numerics relative to the old dual-cache profile.
+- Quantized-layer prefill converts FP8 Q and FP4 K/V to BF16. CANN mode 8
+  limits query length to 16 and cannot consume the Union mask. For Union
+  prefill, gather the current layer's pages in request order, then run
+  UnionSparseGen and BF16 GBSA (mode 0) with the exact per-query mask.
+  One page pair costs 64 KiB. The temporary K/V allocation is capped at
+  4096 pages (256 MiB per rank), counting padding to the longest request.
+  Larger batches and unsupported Union configurations keep the streaming
+  kernel, which processes selected FP4 pages in 32-token tiles.
 - The supported serving profile uses TP4/DP2, `FULL_DECODE_ONLY`, chunked
   prefill, cached prefixes and mixed prefill/decode. Mooncake V2 can pull KV on the decode side
   or push each layer from prefill with `use_layerwise=true`. The push runs after both
@@ -70,6 +71,9 @@
   at most one program per vector core and strides over the active tokens.
   The token count is a runtime loop bound. Normal model dummy execution
   and graph capture compile the serving variants.
+  The Union unpack kernel has a fixed 4096-element tile and four programs
+  per page per plane. Page count comes from the launch grid. It reads
+  physical page strides and skips padding using each request's KV length.
 
 ## Integration checks
 
@@ -78,6 +82,7 @@ Run the MiniMax sparse attention and fused preparation integration tests.
 ```bash
 TORCH_DEVICE_BACKEND_AUTOLOAD=0 pytest -q tests/ut/models/minimax_m3/test_msa_m3.py \
     tests/ut/models/minimax_m3/test_fused_sparse_prepare.py
+pytest -q tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_minimax_union_prefill.py
 ```
 
 The PR records the completed hardware checks and full-model evaluation.
