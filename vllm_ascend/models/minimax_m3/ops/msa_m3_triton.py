@@ -63,6 +63,47 @@ def _unpack_e2m1(packed, dimension, scale):
     return (signed * scale.to(tl.float32)).to(tl.bfloat16)
 
 
+@triton.jit
+def _unpack_compact_prefill_kernel(
+    packed, scales, table, lengths, out, width, table_stride, packed_stride, scale_stride, TILE: tl.constexpr
+):
+    dest = tl.program_id(0)
+    batch = dest // width
+    block = dest % width
+    remaining = tl.load(lengths + batch) - block * 128
+    if remaining <= 0:
+        return
+    page = tl.load(table + batch * table_stride + block).to(tl.int64)
+    # Never dereference a negative padding slot in the source table.
+    remaining = tl.where(page >= 0, remaining, 0)
+    page = tl.maximum(page, 0)
+    # D128 compact pages have contiguous bytes and eight BF16 scales per token.
+    # Use the actual page strides for interleaved physical K and V planes.
+    offsets = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    data = tl.load(packed + page * packed_stride + offsets // 2)
+    scale = tl.load(scales + page * scale_stride + offsets // 16)
+    values = _unpack_e2m1(data, offsets, scale)
+    tl.store(out + dest * (128 * 128) + offsets, tl.where(offsets // 128 < remaining, values, 0.0))
+
+
+def unpack_compact_prefill(
+    cache: tuple[torch.Tensor, torch.Tensor],
+    scales: tuple[torch.Tensor, torch.Tensor],
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    width: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather one layer's compact pages into the bounded BF16 Union workspace."""
+    pages = seq_lens.shape[0] * width
+    out = torch.empty((2, pages, 128, 1, 128), device=block_table.device, dtype=torch.bfloat16)
+    tile = 4096
+    for data, scale, dst in zip(cache, scales, out.unbind()):
+        _unpack_compact_prefill_kernel[(pages, 128 * 128 // tile)](
+            data, scale, block_table, seq_lens, dst, width, block_table.stride(0), data.stride(0), scale.stride(0), tile
+        )
+    return out[0], out[1]
+
+
 # Index-score kernel configuration.
 PREFILL_SCORE_QUERY_TILE_SIZE = 96
 

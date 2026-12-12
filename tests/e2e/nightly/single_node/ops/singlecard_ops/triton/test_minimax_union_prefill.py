@@ -12,6 +12,7 @@ import torch_npu  # noqa: F401
 from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
+from vllm_ascend.models.minimax_m3 import msa_m3
 from vllm_ascend.models.minimax_m3.msa_m3 import AscendMiniMaxM3SparseMetadataBuilder, _can_use_union_attention
 from vllm_ascend.models.minimax_m3.ops.msa_m3_npu import (
     _can_use_index_score_topk_fusion,
@@ -142,6 +143,89 @@ def test_union_fastpath_preserves_indices_masks_and_attention(dtype, num_heads, 
     torch.testing.assert_close(fast, baseline, rtol=0, atol=0)
 
 
+def make_builder(dtype, num_heads, max_tokens, cache_format="native"):
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.bfloat16),
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                "attn": SimpleNamespace(
+                    num_heads=num_heads,
+                    num_kv_heads=1,
+                    head_dim=128,
+                    topk_blocks=TOPK,
+                    main_kv_cache_format=cache_format,
+                )
+            }
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=max_tokens),
+        speculative_config=None,
+        parallel_config=SimpleNamespace(decode_context_parallel_size=1, tensor_parallel_size=1),
+    )
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=dtype)
+    return AscendMiniMaxM3SparseMetadataBuilder(spec, ["attn"], config, torch.device("npu"))
+
+
+@torch.inference_mode()
+def test_compact_union_prefill(monkeypatch):
+    from vllm_ascend.ops.triton.msa.msa_m3_compact_a8c4_cache import compact_a8c4_cache_views
+
+    torch.manual_seed(24871)
+    queries, lengths = [9, 129], [137, 8192]
+    dtype = torch.float8_e4m3fn
+    operands, counts, prefix = make_case(queries, lengths, dtype)
+    table = operands[2]
+    pages = table.numel()
+    table.copy_(torch.randperm(pages, dtype=torch.int32, device="npu").view_as(table))
+    indices, _ = _minimax_m3_index_score_topk(*operands, topk=TOPK, local_blocks=1, need_counts=False)
+    common = AscendCommonAttentionMetadata(
+        query_start_loc=operands[3],
+        query_start_loc_cpu=prefix,
+        seq_lens=operands[4],
+        _seq_lens_cpu=torch.tensor(lengths, dtype=torch.int32),
+        _num_computed_tokens_cpu=torch.tensor(lengths, dtype=torch.int32) - torch.tensor(queries, dtype=torch.int32),
+        num_reqs=len(queries),
+        num_actual_tokens=sum(queries),
+        max_query_len=max(queries),
+        max_seq_len=max(lengths),
+        block_table_tensor=table,
+        slot_mapping=torch.arange(sum(queries), dtype=torch.int64, device="npu"),
+        causal=True,
+    )
+    builder = make_builder(dtype, 16, 256, "a8c4")
+    impl = msa_m3.AscendMiniMaxM3SparseImpl(
+        16,
+        HEAD_DIM,
+        HEAD_DIM**-0.5,
+        1,
+        "fp8",
+        topk_blocks=TOPK,
+        sparse_block_size=BLOCK_SIZE,
+        main_kv_cache_format="a8c4",
+    )
+    # Interleaved physical planes exercise page strides and logical remapping.
+    cache = torch.empty((pages, 2, BLOCK_SIZE, 1, 80), device="npu", dtype=dtype).unbind(1)
+    for data, scales in compact_a8c4_cache_views(cache):
+        data.copy_(torch.randint(256, data.shape, device="npu", dtype=torch.int32).byte())
+        scales.copy_(torch.rand(scales.shape, device="npu") * 0.3 + 0.125)
+    q = torch.randn(sum(queries), 16 * HEAD_DIM, device="npu", dtype=torch.bfloat16)
+    context = SimpleNamespace(attn_metadata={})
+    monkeypatch.setattr(msa_m3, "get_forward_context", lambda: context)
+    layer = SimpleNamespace(layer_name="attn")
+    selections = (None, (indices, counts), None)
+    context.attn_metadata["attn"] = builder.build(0, common)
+    with patch.object(msa_m3, "minimax_m3_sparse_attn_union", wraps=minimax_m3_sparse_attn_union) as union:
+        actual = impl.forward(layer, _to_fp8_e4m3(q), cache, selections, torch.empty_like(q))
+        union.assert_called_once()
+        assert union.call_args.kwargs["select_num_idx"] is counts
+        assert union.call_args.kwargs["indices_are_sorted"]
+        # The same inputs just above the workspace limit must still use streaming FP4.
+        monkeypatch.setattr(msa_m3, "_MAX_COMPACT_UNION_PAGES", pages - 1)
+        context.attn_metadata["attn"] = builder.build(0, common)
+        reference = impl.forward(layer, q, cache, selections, torch.empty_like(q))
+        union.assert_called_once()
+    torch.testing.assert_close(actual, reference, atol=0.005, rtol=0.01)
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @torch.inference_mode()
 def test_union_graph_reads_refreshed_builder_counts(dtype):
@@ -150,19 +234,7 @@ def test_union_graph_reads_refreshed_builder_counts(dtype):
     query_len, num_heads = 129, 16
     operands, _, prefix_cpu = make_case([query_len], [256], dtype)
     index_q, index_key, table, prefix, lengths, start, mask = operands
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(dtype=torch.bfloat16),
-        compilation_config=SimpleNamespace(
-            static_forward_context={
-                "attn": SimpleNamespace(num_heads=num_heads, num_kv_heads=1, head_dim=128, topk_blocks=TOPK)
-            }
-        ),
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=256),
-        speculative_config=None,
-        parallel_config=SimpleNamespace(decode_context_parallel_size=1, tensor_parallel_size=1),
-    )
-    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=128, dtype=dtype)
-    builder = AscendMiniMaxM3SparseMetadataBuilder(spec, ["attn"], config, torch.device("npu"))
+    builder = make_builder(dtype, num_heads, 256)
     common = AscendCommonAttentionMetadata(
         query_start_loc=prefix,
         query_start_loc_cpu=prefix_cpu,
@@ -206,7 +278,7 @@ def test_union_graph_reads_refreshed_builder_counts(dtype):
             256,
             HEAD_DIM**-0.5,
             destination,
-            prepared.union_gbsa_metadata[(num_heads, TOPK)],
+            prepared.union_gbsa_metadata[(num_heads, TOPK, False)],
             select_num_idx=counts if fast else None,
             indices_are_sorted=fast,
         )
@@ -230,8 +302,8 @@ def test_union_graph_reads_refreshed_builder_counts(dtype):
     torch.testing.assert_close(prepared.union_topk_counts_cpu[TOPK], host_before, rtol=0, atol=0)
     assert rebuilt.union_topk_counts[TOPK].data_ptr() == counts.data_ptr()
     assert (
-        rebuilt.union_gbsa_metadata[(num_heads, TOPK)].data_ptr()
-        == prepared.union_gbsa_metadata[(num_heads, TOPK)].data_ptr()
+        rebuilt.union_gbsa_metadata[(num_heads, TOPK, False)].data_ptr()
+        == prepared.union_gbsa_metadata[(num_heads, TOPK, False)].data_ptr()
     )
     assert not torch.equal(counts, before)
     graph.replay()

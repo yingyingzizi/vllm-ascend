@@ -796,7 +796,7 @@ def test_union_prefill_keeps_native_decode(monkeypatch, mock_union_ops, kv_dtype
     assert md.prefill.num_union_groups == 5  # ceil(9/8) + ceil(17/8), not ceil(26/8).
     assert md.prefill.cu_seqlens_q_int64.dtype == torch.int64
     assert md.prefill.cu_seqlens_q_int64.is_contiguous()
-    schedule = md.prefill.union_gbsa_metadata[(16, 16)]
+    schedule = md.prefill.union_gbsa_metadata[(16, 16, False)]
     assert metadata_op.call_count == metadata_calls_before_forward
     union.assert_called_once()
     pre_args = union.call_args.args
@@ -830,7 +830,7 @@ def test_union_prefill_keeps_native_decode(monkeypatch, mock_union_ops, kv_dtype
 
     schedule_before_rebuild = schedule.clone()
     rebuilt = builder.build(0, _create_common_attn_metadata(BatchSpec([513], [33]), 128, torch.device("cpu")))
-    assert rebuilt.prefill.union_gbsa_metadata[(16, 16)].data_ptr() == schedule.data_ptr()
+    assert rebuilt.prefill.union_gbsa_metadata[(16, 16, False)].data_ptr() == schedule.data_ptr()
     assert rebuilt.prefill.cu_seqlens_q_int64.data_ptr() == md.prefill.cu_seqlens_q_int64.data_ptr()
     torch.testing.assert_close(rebuilt.prefill.cu_seqlens_q_int64, torch.tensor([0, 33], dtype=torch.int64))
     assert not torch.equal(schedule, schedule_before_rebuild)
